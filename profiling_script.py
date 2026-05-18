@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-Batch Latency Profiling Script for vLLM.
+Batch Latency Profiling Script for vLLM (Chunked Prefill).
 
 Sweeps GPU graphics clock frequencies and generates diverse batch compositions
-(pure prefill, pure decode, mixed) to collect timing data for latency model fitting.
+(pure prefill, pure decode, mixed with chunked prefill + decode) to collect
+timing data for latency model fitting.
+
+With chunked prefill enabled (chunk_size=2048), long prompts are split across
+multiple steps, creating prefill batches with l_kv > 0 and enabling the
+b_p * l_q * l_kv cross-term to be identified.
 
 Usage:
     conda activate myvllm
@@ -79,19 +84,24 @@ def gen_prompt(length, vocab_size=50000):
 
 
 def run_profiling_at_frequency(engine, gpu_freq, time_limit_s=120):
-    """Run profiling workloads. Returns after time_limit_s seconds.
+    """Run profiling workloads with chunked prefill enabled.
 
     Produces:
-      - Pure prefill batches (single & multi-request)
+      - Pure prefill batches (short single-chunk and long multi-chunk)
       - Pure decode batches (from decode-only runs)
-      - Mixed prefill + decode batches (via continuous injection)
+      - Mixed prefill-chunk + decode batches (via continuous injection)
+
+    With chunk_size=2048, long prompts (>2048 tokens) are split across steps,
+    creating prefill batches where l_kv > 0 (previous chunks already in cache).
     """
     from vllm import SamplingParams
 
-    prefill_lengths = [32, 64, 128, 256, 512, 1024, 2048, 4096]
+    prefill_lengths_short = [128, 256, 512, 1024, 2048]
+    prefill_lengths_long = [3072, 4096, 6144, 7168]
+    prefill_lengths_all = prefill_lengths_short + prefill_lengths_long
+
     t_start = time.time()
     req_counter = 0
-    total_steps = 0
 
     def elapsed():
         return time.time() - t_start
@@ -111,41 +121,34 @@ def run_profiling_at_frequency(engine, gpu_freq, time_limit_s=120):
     while engine.has_unfinished_requests():
         engine.step()
 
-    # --- Phase A: Pure prefill, single request, varying l_q ---
-    # ~40% of time budget
-    phase_a_end = t_start + time_limit_s * 0.30
-    steps_a = 0
-    while elapsed() < time_limit_s * 0.30:
-        prompt_len = random.choice(prefill_lengths)
+    # --- Phase A (10%): Pure prefill, single request, varying l_q ---
+    # Long prompts get chunked: first chunk has l_kv=0, subsequent chunks have
+    # l_kv>0, creating prefill data with the cross-term l_q * l_kv non-zero.
+    while elapsed() < time_limit_s * 0.10:
+        prompt_len = random.choice(prefill_lengths_all)
         ids = gen_prompt(prompt_len)
         engine.add_request(
             prompt={"prompt_token_ids": ids},
             params=SamplingParams(max_tokens=1, temperature=0.0, ignore_eos=True),
             request_id=make_id("pa"))
-        engine.step()
-        steps_a += 1
-    while engine.has_unfinished_requests():
-        engine.step()
-        steps_a += 1
+        while engine.has_unfinished_requests():
+            engine.step()
 
-    # --- Phase B: Batched prefill, varying batch sizes ---
-    while elapsed() < time_limit_s * 0.45:
+    # --- Phase B (8%): Batched prefill, varying batch sizes ---
+    while elapsed() < time_limit_s * 0.18:
         bs = random.choice([2, 4, 8, 16])
-        prompt_len = random.choice(prefill_lengths[:6])  # up to 1024
+        prompt_len = random.choice(prefill_lengths_short[:4])  # up to 1024
         for _ in range(bs):
             ids = gen_prompt(prompt_len)
             engine.add_request(
                 prompt={"prompt_token_ids": ids},
                 params=SamplingParams(max_tokens=1, temperature=0.0, ignore_eos=True),
                 request_id=make_id("pb"))
-        engine.step()
-        steps_a += 1
-    while engine.has_unfinished_requests():
-        engine.step()
-        steps_a += 1
+        while engine.has_unfinished_requests():
+            engine.step()
 
-    # --- Phase C: Decode-only, varying batch sizes and l_kv ---
-    while elapsed() < time_limit_s * 0.65:
+    # --- Phase C (14%): Decode-only, varying batch sizes and l_kv ---
+    while elapsed() < time_limit_s * 0.32:
         bs = random.choice([1, 2, 4, 8, 16])
         prompt_len = random.choice([32, 64, 128])
         max_tok = random.choice([50, 100, 200, 500, 800, 1000])
@@ -153,14 +156,14 @@ def run_profiling_at_frequency(engine, gpu_freq, time_limit_s=120):
             ids = gen_prompt(prompt_len)
             engine.add_request(
                 prompt={"prompt_token_ids": ids},
-                params=SamplingParams(max_tokens=max_tok, temperature=0.8, ignore_eos=True),
+                params=SamplingParams(max_tokens=max_tok, temperature=0.8,
+                                      ignore_eos=True),
                 request_id=make_id("pc"))
         while engine.has_unfinished_requests():
             engine.step()
-            if elapsed() > time_limit_s * 0.70:
+            if elapsed() > time_limit_s * 0.35:
                 break
-        # If time exceeded, break
-        if elapsed() > time_limit_s * 0.70:
+        if elapsed() > time_limit_s * 0.35:
             break
 
     # Drain remaining
@@ -170,35 +173,105 @@ def run_profiling_at_frequency(engine, gpu_freq, time_limit_s=120):
         if time.time() - drain_start > 60:
             break
 
-    # --- Phase D: Mixed batches via continuous injection ---
-    # Inject new prefill requests while decode requests are running
-    mix_start = time.time()
-    # Start background decoding with longer sequences
-    for _ in range(random.choice([4, 8, 16])):
+    # --- Phase D (63%): Mixed batches with chunked prefill + decode ---
+    # Three sub-phases with different decode pool sizes to vary the prefill
+    # chunk budget (chunk_size minus decode tokens) and l_kv diversity.
+
+    # D1 (20%): Few decode + long prefill injection (large prefill chunks)
+    n_bg = random.choice([2, 4, 6])
+    for _ in range(n_bg):
+        ids = gen_prompt(random.choice([32, 64, 128]))
+        engine.add_request(
+            prompt={"prompt_token_ids": ids},
+            params=SamplingParams(max_tokens=random.choice([200, 400, 600, 800]),
+                                  temperature=0.8, ignore_eos=True),
+            request_id=make_id("d1"))
+
+    inject_interval = random.randint(5, 15)
+    step_count = 0
+    while elapsed() < time_limit_s * 0.52:
+        if step_count % inject_interval == 0:
+            for _ in range(random.randint(1, 2)):
+                pl = random.choice(prefill_lengths_long)
+                mt = random.choice([50, 100, 200, 400])
+                ids = gen_prompt(pl)
+                engine.add_request(
+                    prompt={"prompt_token_ids": ids},
+                    params=SamplingParams(max_tokens=mt, temperature=0.8,
+                                          ignore_eos=True),
+                    request_id=make_id("d1"))
+            inject_interval = random.randint(5, 15)
+        if engine.has_unfinished_requests():
+            engine.step()
+            step_count += 1
+        else:
+            break
+
+    # D2 (22%): Many decode + medium/long prefill injection (smaller chunks)
+    n_bg = random.choice([8, 16, 24, 32])
+    for _ in range(n_bg):
         ids = gen_prompt(random.choice([32, 64, 128]))
         engine.add_request(
             prompt={"prompt_token_ids": ids},
             params=SamplingParams(max_tokens=random.choice([100, 200, 400, 600]),
                                   temperature=0.8, ignore_eos=True),
-            request_id=make_id("pd"))
+            request_id=make_id("d2"))
 
     inject_interval = random.randint(3, 10)
     step_count = 0
-    while elapsed() < time_limit_s * 0.95:
+    while elapsed() < time_limit_s * 0.74:
         if step_count % inject_interval == 0:
-            # Inject 1-4 new prefill+decode requests
-            n_inject = random.randint(1, 4)
-            for _ in range(n_inject):
-                pl = random.choice(prefill_lengths[:7])  # up to 2048
+            for _ in range(random.randint(1, 3)):
+                pl = random.choice([512, 1024, 2048, 3072, 4096])
+                mt = random.choice([50, 100, 200, 400])
+                ids = gen_prompt(pl)
+                engine.add_request(
+                    prompt={"prompt_token_ids": ids},
+                    params=SamplingParams(max_tokens=mt, temperature=0.8,
+                                          ignore_eos=True),
+                    request_id=make_id("d2"))
+            inject_interval = random.randint(3, 10)
+        if engine.has_unfinished_requests():
+            engine.step()
+            step_count += 1
+        else:
+            break
+
+    # D3 (21%): Continuous mixed injection -- highest diversity
+    n_bg = random.choice([4, 8, 12])
+    for _ in range(n_bg):
+        ids = gen_prompt(random.choice([32, 64, 128]))
+        engine.add_request(
+            prompt={"prompt_token_ids": ids},
+            params=SamplingParams(
+                max_tokens=random.choice([200, 400, 600, 800, 1000]),
+                temperature=0.8, ignore_eos=True),
+            request_id=make_id("d3"))
+
+    inject_interval = random.randint(2, 8)
+    step_count = 0
+    while elapsed() < time_limit_s * 0.93:
+        if step_count % inject_interval == 0:
+            for _ in range(random.randint(1, 4)):
+                pl = random.choice(prefill_lengths_all)
                 mt = random.choice([50, 100, 200, 400, 600, 800])
                 ids = gen_prompt(pl)
                 engine.add_request(
                     prompt={"prompt_token_ids": ids},
                     params=SamplingParams(max_tokens=mt, temperature=0.8,
                                           ignore_eos=True),
-                    request_id=make_id("pd"))
-            inject_interval = random.randint(3, 12)
-
+                    request_id=make_id("d3"))
+            # Occasionally replenish decode pool
+            if random.random() < 0.3:
+                for _ in range(random.randint(2, 8)):
+                    ids = gen_prompt(random.choice([32, 64]))
+                    engine.add_request(
+                        prompt={"prompt_token_ids": ids},
+                        params=SamplingParams(
+                            max_tokens=random.choice([200, 400, 600]),
+                            temperature=0.8, ignore_eos=True),
+                        request_id=make_id("d3"))
+            inject_interval = random.randint(2, 8)
         if engine.has_unfinished_requests():
             engine.step()
             step_count += 1
@@ -209,7 +282,7 @@ def run_profiling_at_frequency(engine, gpu_freq, time_limit_s=120):
     drain_start = time.time()
     while engine.has_unfinished_requests():
         engine.step()
-        if time.time() - drain_start > 20:
+        if time.time() - drain_start > 30:
             break
 
     total_time = elapsed()
@@ -227,6 +300,8 @@ def main():
                         help="Time budget per frequency in seconds")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    parser.add_argument("--chunk-size", type=int, default=2048,
+                        help="Max num batched tokens (chunked prefill budget)")
     args = parser.parse_args()
 
     random.seed(args.seed)
@@ -250,6 +325,7 @@ def main():
     print(f"  Profiling range: {min(profiling_freqs)}-{max(profiling_freqs)} MHz")
     print(f"  Number of frequency points: {len(profiling_freqs)}")
     print(f"  Time per freq: {args.time_per_freq}s")
+    print(f"  Chunk size (max_num_batched_tokens): {args.chunk_size}")
     est_total = len(profiling_freqs) * (args.time_per_freq + 15)  # +15 overhead
     print(f"  Estimated total time: {est_total // 60}m {est_total % 60}s")
     print()
@@ -257,15 +333,16 @@ def main():
     from vllm import LLM, SamplingParams
 
     try:
-        print("Initializing vLLM engine...")
+        print("Initializing vLLM engine (chunked prefill enabled)...")
         llm = LLM(
             model=args.model_path,
             enforce_eager=True,
-            enable_chunked_prefill=False,
+            enable_chunked_prefill=True,
             enable_prefix_caching=False,
             gpu_memory_utilization=args.gpu_memory_utilization,
             max_model_len=8192,
             max_num_seqs=64,
+            max_num_batched_tokens=args.chunk_size,
             seed=args.seed,
         )
         engine = llm.llm_engine
@@ -285,7 +362,8 @@ def main():
              "--format=csv,noheader"],
             capture_output=True, text=True, timeout=5)
         print(f"GPU: {gpu_result.stdout.strip()}")
-        print(f"vLLM commit: {vllm_commit}\n")
+        print(f"vLLM commit: {vllm_commit}")
+        print(f"Chunked prefill: enabled (chunk_size={args.chunk_size})\n")
 
         for idx, gpu_freq in enumerate(profiling_freqs):
             print(f"[{idx + 1}/{len(profiling_freqs)}] {gpu_freq} MHz ...",

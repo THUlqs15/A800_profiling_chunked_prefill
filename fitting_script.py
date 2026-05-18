@@ -2,10 +2,9 @@
 """
 Fitting script for batch latency model -- Route B+ (9-parameter).
 
-Reads profiling data (JSONL), computes aggregate features per batch,
-and fits the 9-parameter model with *per-batch* prefill/decode overhead
-terms (to capture the amortized weight-loading / kernel-launch cost that
-is paid once per batch, not once per request):
+Reads profiling data (JSONL) from chunked-prefill profiling, computes
+aggregate features per batch, and fits the 9-parameter model with
+*per-batch* prefill/decode overhead terms:
 
   T_pd(f, B) = (1/f) * [w_pf * I{has_prefill}
                         + a_p * sum(l_q^2)
@@ -16,18 +15,13 @@ is paid once per batch, not once per request):
                               + b_d * num_decode]
              + t_c
 
-Where I{has_prefill} = 1 if the batch contains >=1 prefill request (else 0),
-and I{has_decode}  = 1 if the batch contains >=1 decode request  (else 0).
-
-This is the "Route B+" form: decomposes the formerly-lumped constant overhead
-(t_c ~= 21 ms in the earlier 7-param fit) into (i) a prefill-side amortized
-term w_pf/f, (ii) a decode-side amortized term w_dec/f^alpha, and (iii) a
-small residual system overhead t_c. Physically, w_pf and w_dec absorb the
-per-batch weight-loading / HBM traffic that does NOT grow with batch size.
+With chunked prefill enabled, long prompts are split into chunks across steps.
+Subsequent chunks have l_kv > 0 (tokens from previous chunks are in the KV
+cache), making the b_p * sum(l_q * l_kv) cross-term identifiable.
 
 Fitting strategy:
   - MAPE loss, non-negative constraints on all parameters, alpha in [0.01, 1.0]
-  - scipy L-BFGS-B with multi-start (45 starts: 5 alpha x 3 w_pf x 3 w_dec)
+  - scipy L-BFGS-B with multi-start (90 starts: 5 alpha x 3 w_pf x 3 w_dec x 2 b_p)
   - 80/20 split on a balanced subsample (decode-only capped at 5x prefill+mixed)
 
 Usage:
@@ -172,12 +166,13 @@ def fit_routeBplus(features, y):
     for a0 in (0.3, 0.5, 0.7, 0.9, 0.99):
         for wpf0 in (5000.0, 10000.0, 15000.0):
             for wdec0 in (5000.0, 10000.0, 15000.0):
-                x0 = [0.002, 0.0, 140.0, wpf0, wdec0, 0.05, 50.0, a0, 5.0]
-                res = minimize(loss, x0, method="L-BFGS-B",
-                               bounds=bounds,
-                               options={"maxiter": 15000, "ftol": 1e-12})
-                if res.fun < best_loss:
-                    best_loss, best = res.fun, res.x
+                for bp0 in (0.0, 0.05):
+                    x0 = [0.002, bp0, 140.0, wpf0, wdec0, 0.05, 50.0, a0, 5.0]
+                    res = minimize(loss, x0, method="L-BFGS-B",
+                                   bounds=bounds,
+                                   options={"maxiter": 15000, "ftol": 1e-12})
+                    if res.fun < best_loss:
+                        best_loss, best = res.fun, res.x
     return best
 
 
@@ -201,8 +196,8 @@ def evaluate(params, features, y, label=""):
 def main():
     parser = argparse.ArgumentParser(
         description="Fit Route B+ batch latency model (9 parameters)")
-    parser.add_argument("--input", type=str,
-                        default="/home/ubuntu/lqs/profiling_data.jsonl")
+    parser.add_argument("--input", type=str, nargs="+",
+                        default=["/home/ubuntu/lqs/profiling_data.jsonl"])
     parser.add_argument("--output-dir", type=str,
                         default="/home/ubuntu/lqs")
     parser.add_argument("--seed", type=int, default=42)
@@ -211,9 +206,13 @@ def main():
     np.random.seed(args.seed)
 
     # Load & basic filter
-    print(f"Loading data from {args.input}...")
-    records = load_profiling_data(args.input)
-    print(f"Loaded {len(records)} records")
+    records = []
+    for input_file in args.input:
+        print(f"Loading data from {input_file}...")
+        file_records = load_profiling_data(input_file)
+        print(f"  Loaded {len(file_records)} records")
+        records.extend(file_records)
+    print(f"Total loaded: {len(records)} records")
     records = [r for r in records
                if r["num_requests"] > 0 and r["gpu_freq_mhz"] > 0]
     print(f"After basic filter: {len(records)} records")
