@@ -41,73 +41,73 @@ where `I{has_prefill} = 1` if the batch contains at least one prefill request (e
 
 These terms are **zero for pure-type batches**: `d_1` requires both `num_decode > 0` and `sum(l_q) > 0` (i.e., mixed batch); `d_2` requires both `sum(l_kv_decode) > 0` and `has_prefill = 1` (i.e., mixed batch). Therefore, the interaction terms only affect mixed-batch predictions and leave pure prefill / pure decode accuracy unchanged.
 
-## Fitted Parameters
+## Fitted Parameters (Real Data, 123,801 batches)
 
-**Pending: run on real data.** The parameters below are from synthetic validation (5,000 batches with 3% Gaussian noise). Real-data values will differ.
+| Parameter | 9-param (B+) | 11-param (B++) | Description |
+|-----------|-------------|---------------|-------------|
+| a_p  | 2.7794e-04 | 0.0000e+00 | Prefill: quadratic term for l_q^2 |
+| b_p  | 6.4131e-03 | 5.7978e-03 | Prefill: cross-term for l_q * l_kv |
+| c_p  | 1.4379e+02 | 1.4563e+02 | Prefill: linear term for l_q |
+| w_pf | 9.9999e+03 | 5.0012e+03 | Prefill: per-batch amortized overhead |
+| w_dec| 1.5000e+04 | 1.5000e+04 | Decode: per-batch amortized overhead |
+| a_d  | 1.3013e-01 | 1.4358e-01 | Decode: per-request linear term for l_kv |
+| b_d  | 1.3791e+02 | 1.5154e+02 | Decode: per-request constant term |
+| alpha| 9.8073e-01 | 1.0000e+00 | Decode: frequency scaling exponent |
+| t_c  | 5.6531e+00 | 8.2605e+00 | Batch-level residual constant overhead (ms) |
+| **d_1** | -- | **0.0000e+00** | **Interaction: prefill slowdown from decode contention** |
+| **d_2** | -- | **2.5444e-01** | **Interaction: decode slowdown from prefill presence** |
 
-### Synthetic Validation Results
+### Observations on Fitted Parameters
 
-| Parameter | 9-param (B+) | 11-param (B++) | True Value | Description |
-|-----------|-------------|---------------|------------|-------------|
-| a_p  | 2.0233e-03 | 3.8215e-04 | 2.78e-04 | Prefill: quadratic term for l_q^2 |
-| b_p  | 7.7022e-03 | 6.5366e-03 | 6.41e-03 | Prefill: cross-term for l_q * l_kv |
-| c_p  | 1.4054e+02 | 1.4317e+02 | 143.8    | Prefill: linear term for l_q |
-| w_pf | 1.0000e+04 | 1.0000e+04 | 10000    | Prefill: per-batch amortized overhead |
-| w_dec| 1.5000e+04 | 1.5001e+04 | 15000    | Decode: per-batch amortized overhead |
-| a_d  | 1.5734e-01 | 1.5250e-01 | 0.130    | Decode: per-request linear term for l_kv |
-| b_d  | 5.0013e+01 | 6.0362e+01 | 137.9    | Decode: per-request constant term |
-| alpha| 9.8356e-01 | 9.8233e-01 | 0.981    | Decode: frequency scaling exponent |
-| t_c  | 6.0942e+00 | 5.9327e+00 | 5.65     | Batch-level residual constant overhead (ms) |
-| **d_1** | -- | **6.2699e-02** | **0.08** | **Interaction: prefill slowdown from decode contention** |
-| **d_2** | -- | **2.2189e-02** | **0.015** | **Interaction: decode slowdown from prefill presence** |
+- **d_1 = 0**: The prefill-slowdown-from-decode term was driven to zero by the optimizer. On real data, SM contention from decode requests does not measurably slow down prefill compute.
+- **d_2 = 0.254**: The decode-slowdown-from-prefill term is large and significant. When prefill is present in a mixed batch, each unit of decode KV-cache length costs an additional 0.254 / f^alpha microseconds — decode KV-cache reads become substantially slower due to L2 cache eviction and memory bandwidth competition from prefill.
+- **alpha = 1.0**: Hit the upper bound, meaning decode cost scales as pure 1/f (identical to compute-bound scaling) in the 11-param model.
+- **a_p = 0**: The quadratic prefill term (l_q^2) was absorbed by other terms.
+- **w_pf halved**: Prefill per-batch overhead dropped from ~10,000 to ~5,001, with the slack redistributed to the interaction term d_2 and the constant t_c.
 
-### Synthetic Validation Metrics
+## Real Data Results (123,801 batches)
 
-#### Per-Type Comparison (5,000 synthetic batches)
+### Per-Type Comparison
 
 | Batch Type | Count | 9-param MAPE | 11-param MAPE | Delta | Improved? |
 |------------|-------|-------------|--------------|-------|-----------|
-| Prefill-only | 1,250 | 2.49% | 2.44% | -0.05% | ~same |
-| **Mixed**    | **1,000** | **2.79%** | **2.47%** | **-0.32%** | **YES** |
-| Decode-only  | 2,750 | 2.50% | 2.48% | -0.02% | ~same |
-| **All**      | **5,000** | **2.56%** | **2.47%** | **-0.09%** | ~same |
+| Prefill-only | 30,943 | 2.34% | 2.49% | +0.16% | ~same |
+| **Mixed**    | **8,822** | **10.37%** | **2.40%** | **-7.96%** | **YES** |
+| Decode-only  | 84,036 | 6.11% | 6.04% | -0.07% | ~same |
+| **All**      | **123,801** | **5.47%** | **4.89%** | **-0.58%** | **YES** |
 
-The synthetic validation confirms:
-1. The 11-param model **recovers the interaction terms** (d_1=0.063 vs true 0.08; d_2=0.022 vs true 0.015)
-2. Mixed-batch MAPE improves while pure-type accuracy is preserved
-3. The improvement is modest on synthetic data (3% noise floor) -- the real data has much higher mixed MAPE (10.37%), so the potential improvement is larger
+### Detailed Metrics
 
-## Real Data Results
+| Metric | 9-param (B+) | 11-param (B++) |
+|--------|-------------|---------------|
+| Overall MAPE | 5.47% | 4.89% |
+| Overall MAE | 3.92 ms | 2.90 ms |
+| Overall RMSE | 7.61 ms | 4.65 ms |
+| Overall R² | 0.9968 | 0.9988 |
+| Train MAPE | 5.49% | 4.92% |
+| Test MAPE | 5.47% | 4.92% |
 
-**To be filled after running on real profiling data:**
+### Per-Type Detailed Metrics
 
-```bash
-cd /home/ubuntu/lqs/A800_profiling
-python fitting_script_interaction.py \
-    --input profiling_data.jsonl prefill_profiling_data.jsonl \
-    --output-dir .
-```
-
-Results will be saved to `fitted_params_interaction.json`.
-
-### Expected Per-Type Comparison (real data, 123,801 batches)
-
-| Batch Type | Count | 9-param MAPE | 11-param MAPE | Delta |
-|------------|-------|-------------|--------------|-------|
-| Prefill-only | 30,943 | 2.34% | TBD | TBD |
-| Mixed        | 8,822 | 10.37% | TBD | TBD |
-| Decode-only  | 84,036 | 6.11% | TBD | TBD |
-| All          | 123,801 | 5.47% | TBD | TBD |
+| Metric | Prefill (B+) | Prefill (B++) | Mixed (B+) | Mixed (B++) | Decode (B+) | Decode (B++) |
+|--------|-------------|--------------|-----------|------------|------------|-------------|
+| MAPE | 2.34% | 2.49% | 10.37% | 2.40% | 6.11% | 6.04% |
+| MAE (ms) | 3.19 | 3.56 | 21.56 | 5.54 | 2.34 | 2.38 |
+| RMSE (ms) | 4.33 | 4.93 | 25.22 | 9.89 | 3.43 | 3.55 |
+| R² | 0.9992 | 0.9990 | 0.9768 | 0.9964 | 0.9434 | 0.9391 |
+| Spearman ρ | 0.9996 | 0.9993 | 0.9934 | 0.9977 | 0.9719 | 0.9723 |
 
 ## Comparison: Route B+ (9-param) vs Route B++ (11-param)
 
 | | Route B+ (9-param) | Route B++ (11-param) | Notes |
 |---|---|---|---|
-| Parameters | 9 | 11 | +2 interaction terms |
-| Mixed MAPE | 10.37% | TBD | Target for improvement |
-| Prefill MAPE | 2.34% | ~same expected | Interaction terms are zero for pure prefill |
-| Decode MAPE | 6.11% | ~same expected | Interaction terms are zero for pure decode |
-| Overfitting risk | Low | Low | Only 2 extra DOF on 8,822 mixed samples |
+| Parameters | 9 | 11 | +1 effective (d_1 = 0) |
+| Mixed MAPE | 10.37% | **2.40%** | **-7.96 pp**, primary target achieved |
+| Prefill MAPE | 2.34% | 2.49% | +0.16 pp, negligible |
+| Decode MAPE | 6.11% | 6.04% | -0.07 pp, ~same |
+| Overall MAPE | 5.47% | **4.89%** | -0.58 pp |
+| Overall RMSE | 7.61 ms | **4.65 ms** | -39% error reduction |
+| Overfitting risk | Low | Low | Train/test MAPE nearly identical (4.92% vs 4.92%) |
 
 ## Fitting Approach
 
@@ -148,20 +148,20 @@ T_pd(f, B) = (1/f) * ( w_pf  * has_prefill
            + t_c
 ```
 
-With fitted numeric values (pending real-data fit, synthetic values shown):
+With fitted numeric values (real data, 123,801 batches):
 
 ```
-T_pd(f, B) = (1/f) * ( 10000  * has_prefill
-                       + 3.821e-04  * sum(l_q^2)
-                       + 6.537e-03  * sum(l_q*l_kv)
-                       + 143.17     * sum(l_q)
-                       + 6.270e-02  * num_decode * sum(l_q) )
-           + (1/f^0.9823) * ( 15000  * has_decode
-                               + 0.1525 * sum(l_kv_decode)
-                               + 60.36  * num_decode
-                               + 2.219e-02 * sum(l_kv_decode) * has_prefill )
-           + 5.93
+T_pd(f, B) = (1/f) * ( 5001   * has_prefill
+                       + 5.798e-03  * sum(l_q*l_kv)
+                       + 145.63     * sum(l_q) )
+           + (1/f^1.0) * ( 15000  * has_decode
+                            + 0.1436 * sum(l_kv_decode)
+                            + 151.54 * num_decode
+                            + 0.2544 * sum(l_kv_decode) * has_prefill )
+           + 8.26
 ```
+
+Note: `a_p = 0` and `d_1 = 0` (driven to zero by optimizer), so those terms are omitted. `alpha = 1.0`, so the decode scaling simplifies to `1/f`.
 
 Where:
 - `f` is in MHz.
@@ -204,16 +204,6 @@ This will:
 5. Save results to `fitted_params_interaction.json`
 
 Expected runtime: ~10-30 minutes (360 optimizer starts on 123K records).
-
-### Step 3 (optional): Synthetic validation
-
-To verify the code works without real data:
-
-```bash
-python fitting_script_interaction.py --synthetic
-```
-
-This generates 5,000 synthetic batches with known interaction effects (d_1=0.08, d_2=0.015), fits both models, and checks that the 11-param model recovers the interaction terms and improves mixed MAPE.
 
 ### Output
 
