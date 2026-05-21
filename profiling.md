@@ -158,24 +158,42 @@ from vllm.profiling_logger import is_profiling_enabled, log_batch, get_gpu_graph
 conda activate myvllm
 VLLM_PROFILING=1 python profiling_script.py \
     --model-path /home/ubuntu/lqs/LLM_model \
-    --output /home/ubuntu/lqs/profiling_data.jsonl \
+    --output /home/ubuntu/lqs/A800_profiling/profiling_data.jsonl \
     --min-freq 500 \
     --time-per-freq 120 \
     --chunk-size 2048 \
     --seed 42
 ```
 
-This sweeps all supported GPU graphics clocks from `--min-freq` up to 95% of the maximum, spending `--time-per-freq` seconds at each frequency. Memory clock is fixed at the highest supported value. Chunked prefill is enabled with `max_num_batched_tokens=2048`. Output is a JSONL file with one record per batch.
+This sweeps all supported GPU graphics clocks from `--min-freq` up to 95% of the maximum, spending `--time-per-freq` seconds at each frequency for Phase A-D, plus a structure-driven Phase E. Memory clock is fixed at the highest supported value. Chunked prefill is enabled with `max_num_batched_tokens=2048`. Output is a JSONL file with one record per batch.
 
-- Expected runtime: ~2 hours for 56 frequency points on A800-SXM4-80GB
-- Expected output: ~93,000 batch records in `profiling_data.jsonl`
-- Prefill prompt lengths: 128-7168 tokens (prompts >2048 are chunked across steps)
-- Decode max_tokens: 50-1000 (long decode to accumulate large l_kv values)
-- ~63% of time per frequency is allocated to mixed batch collection
+- Expected runtime: ~8 hours for 56 frequency points on A800-SXM4-80GB (~8-10 min per frequency)
+- Expected output: ~348,000 batch records in `profiling_data.jsonl`
+
+### Profiling Phases (per frequency)
+
+The script runs 5 phases at each GPU frequency:
+
+| Phase | Time alloc | Batch type | Description |
+|-------|-----------|------------|-------------|
+| A | 10% | Prefill | Pure prefill, single request, varied l_q (128-7168 tokens, multi-chunk) |
+| B | 8% | Prefill | Batched prefill, varied batch sizes |
+| C | 14% | Decode | Pure decode, varied batch sizes and l_kv |
+| D | 30% | Mixed + Decode | Mixed batch via continuous injection (two sub-phases with varying decode pool sizes) |
+| E | structure-driven | Mixed + Decode | Dedicated mixed profiling with systematic parameter coverage |
+
+**Phase E** is the key addition for mixed-batch accuracy. It maintains a persistent decode request pool and systematically injects prefill requests with controlled parameters:
+
+- `num_decode` ∈ {2, 4, 8, 16, 24, 32, 48}
+- Decode l_kv range (3 configs): short (l_kv ≈ 42-100), medium (l_kv ≈ 178-300), long (l_kv ≈ 428-600)
+- Prefill `l_q` ∈ {128, 256, 512, 1024, 2048, 4096}
+- 2 reps per combination
+
+This produces ~435 mixed batches per frequency (24,345 total across 56 frequencies), ensuring sufficient coverage for accurate model fitting.
 
 ## Step 2.5: Supplementary Prefill-Only Profiling
 
-The main profiling (Step 2) produces very few pure-prefill batches (~213 across 56 frequencies) because chunked prefill turns most long-prompt prefill steps into mixed batches. This dedicated pass collects sufficient pure-prefill samples to improve prefill MAPE.
+The main profiling (Step 2) produces relatively few pure-prefill batches because chunked prefill turns most long-prompt prefill steps into mixed batches. This dedicated pass collects sufficient pure-prefill samples to improve prefill MAPE.
 
 ```bash
 conda activate myvllm
@@ -233,12 +251,21 @@ See `profiling_script.py` in this repository.
 
 Key design choices:
 - **Chunked prefill enabled**: `enable_chunked_prefill=True` with `max_num_batched_tokens=2048`. Long prompts (>2048 tokens) are split across steps; subsequent chunks have `l_kv > 0`, making the `b_p` cross-term identifiable.
-- **4 profiling phases** per frequency: (A) pure prefill single request 10%, (B) batched prefill 8%, (C) decode-only 14%, (D) mixed via continuous injection 63% (three sub-phases with varying decode pool sizes)
-- **Expanded mixed-batch collection**: ~63% of time budget for mixed batches to capture chunked-prefill + decode interactions
+- **5 profiling phases** per frequency: (A) pure prefill single request 10%, (B) batched prefill 8%, (C) decode-only 14%, (D) mixed via continuous injection 30%, (E) dedicated mixed profiling (structure-driven)
+- **Phase E dedicated mixed profiling**: Systematic variation of (num_decode, decode l_kv range, prefill l_q) with persistent decode pools. 7 × 3 × 6 × 2 = 252 injection events per frequency, producing ~435 mixed batches per frequency.
 - **Long prompts for chunking**: prefill lengths include 3072, 4096, 6144, 7168 (multi-chunk) plus 128-2048 (single chunk). Max prompt capped at 7168 to leave room for output tokens within `max_model_len=8192`
 - **Long decode sequences**: max_tokens up to 1000 with `ignore_eos=True` to accumulate large l_kv values
 - **sys.path fix**: removes CWD from Python path to avoid namespace conflict with editable vllm install
 - **Clock verification**: reads back actual GPU frequency after locking, skips if >50 MHz deviation
+
+### prefill_profiling_script.py
+
+See `prefill_profiling_script.py` in this repository.
+
+Key design choices:
+- **Pure-prefill only**: All requests use `max_tokens=1` and engine is drained between groups
+- **Single-request phase**: 9 prompt lengths × 8 reps, covering single-chunk and multi-chunk scenarios
+- **Batched-prefill phase**: 6 batch sizes × 5 prompt lengths × 6 reps
 
 ### fitting_script.py
 
@@ -250,7 +277,19 @@ Key design choices:
 - **Multi-start L-BFGS-B with MAPE loss**: 90 starts over a grid of `alpha0` x `w_pf0` x `w_dec0` x `b_p0`; MAPE (not MSE) chosen so that large-wall-time prefill batches don't dominate the objective. The `b_p0` grid includes 0 and 0.05 since chunked prefill makes this term identifiable.
 - **Non-negative bounds on all 9 parameters**; `alpha` bounded to `[0.01, 1.0]` (0 < alpha <= 1 is the physically meaningful range for memory-bandwidth-bound decode on a GPU with a fixed memory clock).
 - **Outlier removal**: 0.5%-99.5% percentile filtering.
-- **Evaluation on the full 124K dataset** (93K main + 31K supplementary prefill) is reported alongside the balanced-subsample train/test metrics, broken out by batch type (prefill / mixed / decode) with Spearman rank correlation to verify scheduler-ordering quality, not just point accuracy.
+- **Evaluation on the full 379K dataset** (348K main + 31K supplementary prefill) is reported alongside the balanced-subsample train/test metrics, broken out by batch type (prefill / mixed / decode) with Spearman rank correlation to verify scheduler-ordering quality, not just point accuracy.
+
+## Key Files
+
+| File | Description |
+|------|-------------|
+| `profiling_script.py` | Main profiling script (Phase A-E) |
+| `prefill_profiling_script.py` | Supplementary prefill-only profiling |
+| `fitting_script.py` | 9-param Route B+ model fitting |
+| `profiling_data.jsonl` | Main profiling data (output of profiling_script.py) |
+| `prefill_profiling_data.jsonl` | Supplementary prefill data (output of prefill_profiling_script.py) |
+| `fitted_params.json` | Fitted parameters and evaluation metrics |
+| `result.md` | Detailed results and model documentation |
 
 ## Quick Start
 
@@ -260,7 +299,7 @@ conda activate myvllm
 # Step 1: Apply vLLM instrumentation (see Step 1 above for file contents)
 # Create vllm/profiling_logger.py and patch vllm/v1/worker/gpu_model_runner.py
 
-# Step 2: Run profiling with chunked prefill (~2 hours for 56 frequency points)
+# Step 2: Run profiling with chunked prefill (~8 hours for 56 frequency points)
 VLLM_PROFILING=1 python profiling_script.py \
     --model-path /path/to/model \
     --output profiling_data.jsonl \
@@ -290,5 +329,4 @@ python fitting_script.py \
 - The `sys.path` fix in `profiling_script.py` is needed because running from the same directory as the vllm source creates a namespace package conflict with the editable install.
 - GPU frequencies below 500 MHz are skipped to avoid extremely slow execution with large models.
 - The fitting script uses scipy L-BFGS-B (MAPE loss) with 90 multi-start initializations over `(alpha0, w_pf0, w_dec0, b_p0)`; the run selects the starting point that yields the lowest training MAPE.
-- With chunked prefill, the mixed batch proportion should be significantly higher than in the non-chunked case, since the profiling script allocates ~63% of time to mixed batches.
-- The `b_p` parameter (prefill cross-term `l_q * l_kv`) is now identifiable because chunked prefill creates prefill steps with `l_kv > 0`. In the previous non-chunked profiling, `b_p` was always 0 since `l_kv = 0` for all prefill requests.
+- The `b_p` parameter (prefill cross-term `l_q * l_kv`) is now identifiable because chunked prefill creates prefill steps with `l_kv > 0`. In non-chunked profiling, `b_p` would always be 0 since `l_kv = 0` for all prefill requests.

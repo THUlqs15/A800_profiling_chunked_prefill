@@ -11,7 +11,7 @@
 
 ## Model Form
 
-The final batch-execution-time model ("Route B+") decomposes the formerly-lumped constant overhead into (i) a prefill-side amortized term, (ii) a decode-side amortized term, and (iii) a small residual system overhead. With chunked prefill enabled, long prompts are split into chunks of `max_num_batched_tokens` (2048 tokens); subsequent chunks have `l_kv > 0` (previous chunks already in KV cache), making the cross-term `b_p * sum(l_q * l_kv)` identifiable.
+The batch-execution-time model ("Route B+") decomposes the formerly-lumped constant overhead into (i) a prefill-side amortized term, (ii) a decode-side amortized term, and (iii) a small residual system overhead. With chunked prefill enabled, long prompts are split into chunks of `max_num_batched_tokens` (2048 tokens); subsequent chunks have `l_kv > 0` (previous chunks already in KV cache), making the cross-term `b_p * sum(l_q * l_kv)` identifiable.
 
 ```
 T_pd(f, B) = (1/f)       * [ w_pf  * I{has_prefill}
@@ -30,36 +30,36 @@ where `I{has_prefill} = 1` if the batch contains at least one prefill request (e
 
 | Parameter | Value | Description |
 |-----------|-------|-------------|
-| a_p  | 2.7752e-04 | Prefill: quadratic term for l_q^2 (small but non-zero with supplementary prefill data) |
-| b_p  | 6.4130e-03 | Prefill: cross-term for l_q * l_kv (cross-attention cost of chunk attending to prior KV cache) |
-| c_p  | 1.4379e+02 | Prefill: linear term for l_q (per-token prefill compute) |
-| w_pf | 9.9999e+03 | Prefill: per-batch amortized overhead (weight load / launch) |
+| a_p  | 0.0000e+00 | Prefill: quadratic term for l_q^2 (driven to zero; absorbed by cross-term and linear term) |
+| b_p  | 6.0000e-03 | Prefill: cross-term for l_q * l_kv (cross-attention cost of chunk attending to prior KV cache) |
+| c_p  | 1.4555e+02 | Prefill: linear term for l_q (per-token prefill compute) |
+| w_pf | 5.0002e+03 | Prefill: per-batch amortized overhead (weight load / launch) |
 | w_dec| 1.5000e+04 | Decode:  per-batch amortized overhead (weight load / launch) |
-| a_d  | 1.3013e-01 | Decode: per-request linear term for l_kv (attention read) |
-| b_d  | 1.3791e+02 | Decode: per-request constant term |
-| alpha| 9.8073e-01 | Decode: frequency scaling exponent (0 < alpha <= 1) |
-| t_c  | 5.6531e+00 | Batch-level residual constant overhead (ms) |
+| a_d  | 1.6748e-01 | Decode: per-request linear term for l_kv (attention read) |
+| b_d  | 1.0264e+02 | Decode: per-request constant term |
+| alpha| 9.8808e-01 | Decode: frequency scaling exponent (0 < alpha <= 1) |
+| t_c  | 6.5821e+00 | Batch-level residual constant overhead (ms) |
 
-**Note on `b_p`**: Non-zero (6.41e-03) thanks to chunked prefill. With `enable_chunked_prefill=True` and `max_num_batched_tokens=2048`, long prompts are split across steps. The second and subsequent chunks have `l_kv > 0` (tokens from prior chunks already in KV cache), providing the variation needed to identify this cross-term. For example, a 4096-token prompt produces chunk 1 with (l_q=2048, l_kv=0) and chunk 2 with (l_q=2048, l_kv=2048). In the previous non-chunked profiling, all prefill requests had `l_kv = 0`, making `b_p` unidentifiable (fitted as 0).
+**Note on `a_p`**: Driven to zero by the optimizer. With chunked prefill capping `l_q` at 2048, the quadratic term `l_q^2` has limited dynamic range. The model assigns all prefill compute cost to the cross-term `b_p * l_q * l_kv` and the linear term `c_p * l_q`.
 
-**Note on `a_p`**: Near-zero (2.78e-04) but non-zero after supplementary prefill profiling provided 30,730 additional pure-prefill samples. With chunked prefill, `l_q` is capped at the chunk size (2048), so the quadratic term `l_q^2` has limited dynamic range. The model assigns most prefill compute cost to the cross-term `b_p * l_q * l_kv` and the linear term `c_p * l_q`.
+**Note on `b_p`**: Non-zero (6.00e-03) thanks to chunked prefill. With `enable_chunked_prefill=True` and `max_num_batched_tokens=2048`, long prompts are split across steps. The second and subsequent chunks have `l_kv > 0` (tokens from prior chunks already in KV cache), providing the variation needed to identify this cross-term.
 
-**Note on `w_pf`**: Fitted to ~10,000, lower than the initial fit's ~15,000. The supplementary prefill data (30K+ pure-prefill batches at varied batch sizes and prompt lengths) provides better separation between the per-batch overhead and per-request compute terms, resulting in a more accurate decomposition.
+**Note on `w_pf`**: Fitted to ~5,000. The enriched dataset (with dedicated mixed profiling phase) provides better separation between the per-batch overhead and per-request compute terms.
 
 **Note on `w_dec`**: Remains at ~15,000, consistent with the cost of traversing 40 transformer layers once (weight-read-bound) at a reference frequency of 1 GHz: ~15 ms.
 
-**Note on `alpha`**: The fitted value is 0.981, close to 1.0. Decode scales nearly as `1/f`, confirming that decode is strongly memory-bandwidth-bound at the A800's fixed 1593 MHz HBM clock.
+**Note on `alpha`**: The fitted value is 0.988, close to 1.0. Decode scales nearly as `1/f`, confirming that decode is strongly memory-bandwidth-bound at the A800's fixed 1593 MHz HBM clock.
 
-**Note on `b_d`**: 137.9 in the chunked-prefill regime, higher than the 50.5 in the non-chunked case. This reflects the higher per-request constant overhead when the scheduler handles more complex batching logic with chunked prefill.
+**Note on `b_d`**: 102.6 in this dataset, reflecting the per-request constant overhead when the scheduler handles chunked prefill batching logic.
 
 ## GPU Frequency Information
 
 - **GPU model**: NVIDIA A800-SXM4-80GB
 - **Memory clock (fixed)**: 1593 MHz (only supported value; memory clock locking not supported on this GPU)
 - **Graphics clock range profiled**: 510 - 1335 MHz (up to 94.7% of max 1410 MHz)
-- **Number of distinct graphics frequencies**: 56 target frequencies (61 unique observed values due to minor GPU clock jitter)
+- **Number of distinct graphics frequencies**: 56
 - **Graphics clock frequencies profiled (MHz)**: 510, 525, 540, 555, 570, 585, 600, 615, 630, 645, 660, 675, 690, 705, 720, 735, 750, 765, 780, 795, 810, 825, 840, 855, 870, 885, 900, 915, 930, 945, 960, 975, 990, 1005, 1020, 1035, 1050, 1065, 1080, 1095, 1110, 1125, 1140, 1155, 1170, 1185, 1200, 1215, 1230, 1245, 1260, 1275, 1290, 1305, 1320, 1335
-- **Fitted alpha value**: 0.981 (interpretation: decode latency scales as 1/f^0.981, essentially 1/f)
+- **Fitted alpha value**: 0.988 (interpretation: decode latency scales as 1/f^0.988, essentially 1/f)
 
 ## Evaluation Metrics
 
@@ -67,56 +67,49 @@ where `I{has_prefill} = 1` if the batch contains at least one prefill request (e
 
 | Metric | Train | Test |
 |--------|-------|------|
-| MAPE   | 5.49% | 5.47% |
-| MAE    | 3.8386 ms | 3.8064 ms |
-| RMSE   | 7.3376 ms | 7.2596 ms |
-| R^2    | 0.996786 | 0.996896 |
+| MAPE   | 4.57% | 4.58% |
+| MAE    | 2.00 ms | 2.01 ms |
+| RMSE   | 3.53 ms | 3.54 ms |
+| R^2    | 0.9984 | 0.9984 |
 
-### Per-Type Metrics (evaluated on full 124K dataset)
+### Per-Type Metrics (evaluated on full 379K dataset)
 
-| Batch Type | Count | MAPE | MAE | Median wall_time | Spearman rho |
-|------------|-------|------|-----|------------------|-------------|
-| Prefill-only | 30,943 | 2.34% | 3.19 ms | 238.9 ms | 0.9996 |
-| Mixed        | 8,822 | 10.37% | 21.56 ms | 314.3 ms | 0.9934 |
-| Decode-only  | 84,036 | 6.11% | 2.34 ms | 35.3 ms | 0.9719 |
-| **All**      | **123,801** | **5.47%** | **3.92 ms** | **42.5 ms** | **0.9892** |
-
-### Comparison: Non-Chunked vs Chunked Prefill
-
-| | Non-Chunked | **Chunked Prefill** | Notes |
-|---|---|---|---|
-| b_p | 0.0 | **6.41e-03** | Cross-term now identifiable |
-| a_p | 4.79e-03 | **2.78e-04** | Mostly absorbed by b_p and c_p |
-| c_p | 136.5 | **143.8** | Slightly higher linear prefill cost |
-| w_pf | 15,000 | **10,000** | Better separated with 30K+ prefill samples |
-| b_d | 50.5 | **137.9** | Higher per-request decode constant |
-| alpha | 0.974 | **0.981** | Closer to pure 1/f scaling |
-| t_c | 4.65 | **5.65** | Slightly higher residual overhead |
-| Overall MAPE | 4.82% | **5.47%** | |
-| Prefill MAPE | 5.01% | **2.34%** | Supplementary prefill profiling (30,943 vs 213 samples) |
-| Mixed MAPE | 5.65% | **10.37%** | More mixed samples (8822 vs 2608) |
-| Decode MAPE | 4.79% | **6.11%** | |
-| Mixed Spearman rho | 0.9958 | **0.9934** | High rank correlation maintained |
-
-The key achievement of the chunked-prefill profiling is the identification of `b_p = 6.41e-03`, the cross-attention cost coefficient. This parameter is essential for accurate latency prediction when chunked prefill is enabled, as it captures the cost of each prefill chunk attending to tokens from previous chunks already in the KV cache. The supplementary prefill-only profiling pass (30,730 additional pure-prefill batches) brought prefill MAPE down from 12.79% to 2.34%.
+| Batch Type | Count | MAPE | MAE | RMSE | R² | Median wall_time | Spearman ρ |
+|------------|-------|------|-----|------|----|------------------|------------|
+| Prefill-only | 36,685 | 3.41% | 3.93 ms | 5.34 ms | 0.9988 | 233.3 ms | 0.9992 |
+| Mixed        | 24,345 | 4.05% | 6.66 ms | 9.92 ms | 0.9961 | 147.6 ms | 0.9984 |
+| Decode-only  | 318,252 | 4.73% | 1.41 ms | 2.09 ms | 0.9251 | 27.1 ms | 0.9543 |
+| **All**      | **379,282** | **4.56%** | **1.99 ms** | **3.57 ms** | **0.9985** | **29.0 ms** | **0.9697** |
 
 **Fitting approach**: Non-linear optimization (scipy L-BFGS-B) with MAPE loss and non-negative parameter constraints. Multi-start grid over `alpha0 in {0.3, 0.5, 0.7, 0.9, 0.99}` x `w_pf0 in {5000, 10000, 15000}` x `w_dec0 in {5000, 10000, 15000}` x `b_p0 in {0.0, 0.05}` (90 starts total), selecting the best by training-set MAPE. `alpha` is constrained to `[0.01, 1.0]`; all other parameters are constrained to be non-negative.
 
 ## Data Summary
 
-- **Total batches profiled**: 123,801 (93,071 from main profiling + 30,730 from supplementary prefill-only profiling)
-- **Balanced training set**: 122,563 (after outlier removal + decode subsampling at 5x)
-- **Train set size**: 98,050
-- **Test set size**: 24,513
-- **GPU graphics frequency range**: 510 - 1410 MHz (61 unique observed values)
+- **Total batches profiled**: 379,282 (348,504 from main profiling + 30,778 from supplementary prefill-only profiling)
+- **Balanced training set**: 354,798 (after outlier removal + decode subsampling at 5x)
+- **Train set size**: 283,838
+- **Test set size**: 70,960
+- **GPU graphics frequency range**: 510 - 1335 MHz (56 frequency points)
 - **Fixed memory clock**: 1593 MHz
-- **Pure prefill batches**: 30,943 (213 from main + 30,730 from supplementary)
-- **Pure decode batches**: 84,036
-- **Mixed batches**: 8,822
+- **Pure prefill batches**: 36,685 (5,907 from main + 30,778 from supplementary)
+- **Pure decode batches**: 318,252
+- **Mixed batches**: 24,345
 - **Prefill l_q range**: [1, 2048] (capped by chunk size)
-- **Decode l_kv range**: [32, 7966]
+- **Decode l_kv range**: [32, 7566]
 - **Batch size range**: [1, 64]
-- **Wall time range**: 20.53 - 806.24 ms
+
+### Data Collection Details
+
+The main profiling script (`profiling_script.py`) runs 5 phases per GPU frequency:
+- **Phase A** (10%): Pure prefill, single request, varied l_q
+- **Phase B** (8%): Batched prefill, varied batch sizes
+- **Phase C** (14%): Pure decode, varied batch sizes and l_kv
+- **Phase D** (30%): Mixed batch via continuous injection (natural proportions)
+- **Phase E** (dedicated): Systematic mixed-batch profiling — maintains a persistent decode pool and injects prefill requests with controlled parameters: `num_decode ∈ {2,4,8,16,24,32,48}`, decode l_kv range (3 configs), prefill `l_q ∈ {128,256,512,1024,2048,4096}`, 2 reps each
+
+Phase E is structure-driven (not time-limited) and produces ~435 mixed batches per frequency, ensuring sufficient mixed-batch coverage for accurate model fitting.
+
+The supplementary prefill profiling (`prefill_profiling_script.py`) collects pure-prefill batches at varied prompt lengths and batch sizes.
 
 ## Usage
 
@@ -133,17 +126,16 @@ T_pd(f, B) = (1/f) * ( w_pf  * has_prefill
            + t_c
 ```
 
-With fitted numeric values (chunked prefill, chunk_size=2048):
+With fitted numeric values (since `a_p = 0`, the quadratic term is omitted):
 
 ```
-T_pd(f, B) = (1/f) * ( 10000  * has_prefill
-                       + 2.775e-04  * sum(l_q^2)
-                       + 6.413e-03  * sum(l_q*l_kv)
-                       + 143.79     * sum(l_q) )
-           + (1/f^0.9807) * ( 15000  * has_decode
-                               + 0.1301 * sum(l_kv_decode)
-                               + 137.91 * num_decode )
-           + 5.65
+T_pd(f, B) = (1/f) * ( 5000   * has_prefill
+                       + 6.000e-03  * sum(l_q*l_kv)
+                       + 145.55     * sum(l_q) )
+           + (1/f^0.9881) * ( 15000  * has_decode
+                               + 0.1675 * sum(l_kv_decode)
+                               + 102.64 * num_decode )
+           + 6.58
 ```
 
 Where:
